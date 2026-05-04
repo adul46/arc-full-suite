@@ -1,4 +1,8 @@
 .env
+wallet_export.csv
+wallet_addresses.txt
+wallet_addresses_plain.txt
+.venv/
 __pycache__/
 *.pyc
 *.log

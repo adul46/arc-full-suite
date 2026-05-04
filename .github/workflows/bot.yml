@@ -2,31 +2,95 @@ name: Arc Bot Auto-Run
 
 on:
   schedule:
-    - cron: '0 0 * * *'  # كل يوم منتصف الليل
+    - cron: '*/30 * * * *'  # Every 30 minutes (48 runs/day)
   workflow_dispatch:       # تشغيل يدوي من GitHub
+
+permissions:
+  actions: read
+  contents: read
 
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash --noprofile --norc -euo pipefail {0}
 
     steps:
+      - name: Require default branch for manual runs
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if [ "${{ github.ref_name }}" != "${{ github.event.repository.default_branch }}" ]; then
+            echo "Manual runs are only allowed on ${{ github.event.repository.default_branch }}"
+            exit 1
+          fi
+
+      - name: Skip if another run is active
+        id: overlap_check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          other_runs=$(gh api "repos/${{ github.repository }}/actions/workflows/bot.yml/runs?branch=${{ github.ref_name }}&status=in_progress&per_page=20" --jq '.workflow_runs | map(select(.id != ${{ github.run_id }})) | length')
+          if [ "$other_runs" -gt 0 ]; then
+            echo "skip_run=true" >> "$GITHUB_OUTPUT"
+            echo "Another run is already in progress; skipping this run to avoid backlog."
+          else
+            echo "skip_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout repo
+        if: steps.overlap_check.outputs.skip_run != 'true'
         uses: actions/checkout@v3
+        with:
+          persist-credentials: false
+          fetch-depth: 1
 
       - name: Setup Python
+        if: steps.overlap_check.outputs.skip_run != 'true'
         uses: actions/setup-python@v4
         with:
           python-version: '3.10'
 
       - name: Install dependencies
+        if: steps.overlap_check.outputs.skip_run != 'true'
         run: pip install -r bot/requirements.txt
 
       - name: Create .env
+        if: steps.overlap_check.outputs.skip_run != 'true'
+        env:
+          ARC_ENV_FILE: ${{ secrets.ARC_ENV_FILE }}
+          PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
+          RPC_URL: ${{ secrets.RPC_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          echo "PRIVATE_KEY=${{ secrets.PRIVATE_KEY }}" >> .env
-          echo "RPC_URL=${{ secrets.RPC_URL }}" >> .env
-          echo "TELEGRAM_BOT_TOKEN=${{ secrets.TELEGRAM_BOT_TOKEN }}" >> .env
-          echo "TELEGRAM_CHAT_ID=${{ secrets.TELEGRAM_CHAT_ID }}" >> .env
+          umask 077
 
-      - name: Run bot once
-        run: timeout 60 python3 bot/bot.py || true
+          if [ -n "$ARC_ENV_FILE" ]; then
+            printf '%s\n' "$ARC_ENV_FILE" > .env
+          else
+            {
+              echo "PRIVATE_KEY=$PRIVATE_KEY"
+              echo "RPC_URL=$RPC_URL"
+              echo "TELEGRAM_BOT_TOKEN=$TELEGRAM_BOT_TOKEN"
+              echo "TELEGRAM_CHAT_ID=$TELEGRAM_CHAT_ID"
+            } > .env
+          fi
+
+          wallet_count=$(grep -Ec '^PRIVATE_KEY(_[0-9]+)?=' .env || true)
+          if [ "$wallet_count" -eq 0 ]; then
+            echo "No wallet keys found in .env"
+            exit 1
+          fi
+
+          chmod 600 .env
+          echo "Configured wallets: $wallet_count"
+
+      - name: Run one bot cycle
+        if: steps.overlap_check.outputs.skip_run != 'true'
+        run: python3 -c "from bot.bot import run_bot; run_bot()"
+
+      - name: Remove .env
+        if: always() && steps.overlap_check.outputs.skip_run != 'true'
+        run: rm -f .env
